@@ -1,0 +1,18 @@
+# 이 저장소에서 사람 승인이 필요한 명령. .claude/hooks/guard.py가 Bash 명령마다 정규식(re.search)으로 찾아 막는다.
+# 처음에는 agent-ops의 repos/campus-look-illustrator-inspector.toml에서 만들었고, 이제 이 파일이 주인이다. 정규식을 빼거나 느슨하게 하는 변경은 사람이 본다.
+
+[[commands]]
+pattern = '''(?i)\b(powershell|pwsh)(\.exe)?\b.*install-illustrator-script\.ps1'''
+why = '''설치기: %LOCALAPPDATA%\Campuslook\IllustratorProofCheck에 실행 파일을 덮어쓰고, 시작 메뉴 바로 가기를 만들고, Illustrator의 Program Files 스크립트 폴더에 JSX를 복사한다(관리자 권한 상승 포함).'''
+
+[[commands]]
+pattern = '''(?i)\b(powershell|pwsh)(\.exe)?\b.*windows-cutover\.ps1.*\b(Backup|RecordPostState|Rollback)\b'''
+why = '''설치본 백업·사후 기록·되돌리기: 설치된 파일과 바로 가기, Program Files의 JSX를 복사·복원·삭제한다. 인자 없는 기본 Preflight(조사만)는 막지 않는다.'''
+
+[[commands]]
+pattern = '''(?i)\b(powershell|pwsh)(\.exe)?\b.*\b(inspect-illustrator|run-proof-check|batch-check-ai|check-active-illustrator)\.ps1'''
+why = '''실제 Illustrator를 COM으로 여는 검사 실행: 사용자의 Illustrator에서 문서를 열고 저장 없이 닫으며 대화 상자를 끈다. 저장소 밖 runtime 폴더에 보고서와 PNG도 쓴다.'''
+
+[[commands]]
+pattern = '''(?:^|[;&|(]|\b(?:bash|sh)\b|\btimeout\s+\S+|\S=\S*)\s*(?:-\S+\s+)*["']?(?:\.{0,2}/)?(?:[\w.~${}-]+/)*check-proof\.sh["']?\s+(?!-h\b|--help\b|\d?[<>]|[;&|)])\S'''
+why = '''시안 검사 CLI를 실제 파일로 실행: 위 inspect-illustrator.ps1을 불러 Illustrator를 연다. --help, 인자 없는 실행(사용법만 출력), bash -n은 막지 않는다.'''
