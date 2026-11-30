@@ -238,12 +238,13 @@ def piped_into_shell(cmd):
         toks = list(lex)
     except ValueError:
         return []
-    out, left, cur, sep = [], [], [], None
+    out, piped, cur, sep = [], [], [], None
     for t in toks + [";"]:
         if t and set(t) <= set(PUNCT):
             if sep in ("|", "|&") and program(cur) in SHELLS and not shell_payloads(cur):
-                out += left
-            left, cur, sep = cur, [], t
+                out += piped + [" ".join(piped)]  # 낱말 하나하나와, 이어 붙인 글(printf 'git push origin ' main)
+            piped = piped + cur if t in ("|", "|&") else []  # `a | cat | bash`: 같은 파이프라인의 앞 토막을 모두 모은다
+            cur, sep = [], t
         else:
             cur.append(t)
     return out
