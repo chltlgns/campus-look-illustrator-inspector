@@ -44,8 +44,6 @@ MAIN = ("main", "master")
 GIT_OPT_WITH_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}
 PUSH_OPT_WITH_VALUE = {"-o", "--push-option", "--repo", "--receive-pack", "--exec"}
 # gh의 -R/--repo는 pr 앞에도 올 수 있다(`gh -R o/r pr merge 1`).
-_REPO_OPT = r"(?:\s+(?:-R\S+|-R(?:=|\s+)\S+|--repo(?:=|\s+)\S+))*"
-GH_MERGE = re.compile(r"\bgh" + _REPO_OPT + r"\s+pr" + _REPO_OPT + r"\s+merge\b[^|;&\n]*")
 # gh api든 curl이든 PR 병합 API(REST의 pulls/<번호>/merge, GraphQL의 mergePullRequest)를 부르면 직접 병합이다. 번호가 $PR 같은 변수여도 막는다.
 API_MERGE = re.compile(r"pulls/[^/\s'\"]+/merge\b|mergePullRequest")
 SHELLS = {"bash", "sh", "zsh", "dash"}
@@ -74,39 +72,116 @@ def glob_is_secret(g):
     return any(fnmatch.fnmatch(name, pat.rsplit("/", 1)[-1]) for pat in pats for name in SECRET_SAMPLES)
 
 
-def commands_in(cmd, depth=0):
-    """명령과, 그 안에서 `bash -c '...'`처럼 셸에 넘긴 명령들. 셸 안의 명령도 같은 규칙으로 본다."""
-    out = [cmd]
-    if depth > 3:
-        return out
-    for seg in re.split(r"&&|\|\||[|;&\n]", cmd):
-        try:
-            toks = shlex.split(seg)
-        except ValueError:
-            continue
-        for n, t in enumerate(toks[:-2]):
-            if os.path.basename(t) in SHELLS and re.fullmatch(r"-\w*c\w*", toks[n + 1]):
-                out += commands_in(toks[n + 2], depth + 1)
+PUNCT = ";&|()"
+SHELL_OPT_WITH_VALUE = {"-O", "+O", "-o", "+o", "--rcfile", "--init-file"}
+GH_GLOBAL_WITH_VALUE = {"-R", "--repo"}
+GH_MERGE_WITH_VALUE = {"-b", "--body", "-F", "--body-file", "-t", "--subject", "-A", "--author-email", "--match-head-commit", "-R", "--repo"}
+HTTP_TOOLS = {"curl", "wget", "http", "https", "xh"}
+
+
+def segments(cmd):
+    """따옴표를 존중해 최상위 구분자(&& || | ; & 줄바꿈, $( 와 괄호)로 나눈 명령 토막들(토큰 목록)."""
+    lex = shlex.shlex(cmd.replace("\n", " ; "), posix=True, punctuation_chars=PUNCT)
+    lex.whitespace_split = True
+    lex.commenters = ""
+    try:
+        toks = list(lex)
+    except ValueError:  # 닫히지 않은 따옴표: 거칠게라도 나눠 본다
+        return [seg.split() for seg in re.split(r"&&|\|\||[|;&\n()]", cmd)]
+    out, cur = [], []
+    for t in toks:
+        if t and set(t) <= set(PUNCT):
+            if cur:
+                out.append(cur)
+            cur = []
+        else:
+            cur.append(t)
+    if cur:
+        out.append(cur)
     return out
 
 
-def merge_is_auto(text):
-    """`gh pr merge`의 실제 옵션에 --auto가 있는지. --body "…--auto…" 같은 글 속 문자열은 치지 않는다."""
-    try:
-        toks = shlex.split(text)
-    except ValueError:
-        toks = text.split()
-    if any(t == "--admin" or t.startswith("--admin=") for t in toks):
+def shell_payloads(toks):
+    """`bash -c '…'`, `sh -lc "…"`, `bash --noprofile -O extglob -c '…'`에서 셸에 넘긴 명령 문자열."""
+    out = []
+    for n, t in enumerate(toks):
+        if os.path.basename(t) not in SHELLS:
+            continue
+        k, has_c = n + 1, False
+        while k < len(toks):
+            a = toks[k]
+            if a in SHELL_OPT_WITH_VALUE:
+                k += 2
+                continue
+            if a.startswith("--"):
+                k += 1
+                continue
+            if re.fullmatch(r"[-+]\w+", a):
+                has_c = has_c or (a.startswith("-") and "c" in a)
+                k += 1
+                continue
+            break
+        if has_c and k < len(toks):
+            out.append(toks[k])
+    return out
+
+
+def commands_in(cmd, depth=0):
+    """명령 문자열과, 그 안에서 셸에 넘긴 명령 문자열들. 모두 같은 규칙으로 본다."""
+    out = [cmd]
+    if depth > 3:
+        return out
+    for toks in segments(cmd):
+        for payload in shell_payloads(toks):
+            out += commands_in(payload, depth + 1)
+    return out
+
+
+def merges_directly(toks):
+    """토막이 `gh [-R x] pr [-R x] merge …`인데 실제 옵션에 --auto가 없거나 --admin이 있는지. 옵션 값(--body 등)은 건너뛴다."""
+    i = next((n for n, t in enumerate(toks) if os.path.basename(t) == "gh"), None)
+    if i is None:
         return False
-    return any(t in ("--auto", "--auto=true", "--auto=1") for t in toks)
+    k, words = i + 1, []
+    while k < len(toks) and len(words) < 2:
+        a = toks[k]
+        if a in GH_GLOBAL_WITH_VALUE:
+            k += 2
+            continue
+        if a.startswith("-"):
+            k += 1
+            continue
+        words.append(a)
+        k += 1
+    if words != ["pr", "merge"]:
+        return False
+    auto = admin = False
+    while k < len(toks):
+        a = toks[k]
+        if a in GH_MERGE_WITH_VALUE:
+            k += 2
+            continue
+        if a in ("--auto", "--auto=true", "--auto=1"):
+            auto = True
+        elif a.startswith("--auto="):
+            auto = False
+        elif a == "--admin" or a.startswith("--admin="):
+            admin = True
+        k += 1
+    return admin or not auto
 
 
-def pushes_main(seg, cwd):
-    """명령 한 토막이 git push로 main/master를 바꾸는지. refspec이 없거나 HEAD면 지금 브랜치로 본다."""
-    try:
-        toks = shlex.split(seg)
-    except ValueError:
-        toks = seg.split()
+def calls_merge_api(toks):
+    """토막이 gh api나 curl 같은 HTTP 도구로 PR 병합 API를 부르는지. 병합 API 이름을 검색·출력만 하는 명령은 치지 않는다."""
+    names = [os.path.basename(t) for t in toks]
+    gh_api = any(names[n] == "gh" and "api" in toks[n + 1:] for n in range(len(names)))
+    if not (gh_api or HTTP_TOOLS & set(names)):
+        return False
+    return bool(API_MERGE.search(" ".join(toks)))
+
+
+def pushes_main(toks, cwd):
+    """명령 한 토막(토큰 목록)이 git push로 main/master를 바꾸는지. refspec이 없거나 HEAD면 지금 브랜치로 본다."""
     i = next((n for n, t in enumerate(toks) if os.path.basename(t) == "git"), None)
     if i is None:
         return False
@@ -229,18 +304,17 @@ def main():
         return
 
     full = str(ti.get("command", ""))
-    for cmd in commands_in(full):
+    cmds = commands_in(full)
+    for cmd in cmds:
         if SECRET_IN_CMD.search(cmd) and READ_VERBS.search(cmd):
             block("비밀 파일을 읽는 명령입니다.")
-        for seg in re.split(r"&&|\|\||[|;&\n]", cmd):
-            if pushes_main(seg, cwd):
+        for toks in segments(cmd):
+            if pushes_main(toks, cwd):
                 block("main에 직접 push할 수 없습니다. 브랜치에 커밋하고 PR을 올리세요.")
-        for m in GH_MERGE.finditer(cmd):
-            if not merge_is_auto(m.group(0)):
+            if merges_directly(toks):
                 block("PR을 직접 병합하지 않습니다. `gh pr merge --auto --squash`로 자동 병합만 켜세요.")
-        if API_MERGE.search(cmd):
-            block("API로 PR을 병합하지 않습니다. `gh pr merge --auto --squash`로 자동 병합만 켜세요.")
-    cmd = full
+            if calls_merge_api(toks):
+                block("API로 PR을 병합하지 않습니다. `gh pr merge --auto --squash`로 자동 병합만 켜세요.")
 
     top = git(["rev-parse", "--show-toplevel"], cwd)
     if not top:
@@ -249,7 +323,7 @@ def main():
     if rules is None:
         block(".claude/guard.toml을 읽지 못했습니다(문법 오류나 틀린 정규식). 고칠 때까지 위험 명령을 가릴 수 없습니다.")
     for pattern, why in rules:
-        if re.search(pattern, cmd):
+        if any(re.search(pattern, c) for c in cmds):
             block("사람 승인이 필요한 명령입니다.\n규칙: %s%s" % (pattern, "\n이유: " + why if why else ""))
 
 
