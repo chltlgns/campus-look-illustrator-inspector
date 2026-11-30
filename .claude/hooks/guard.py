@@ -79,8 +79,14 @@ GH_MERGE_WITH_VALUE = {"-b", "--body", "-F", "--body-file", "-t", "--subject", "
 # 병합 API 문자열이 이 명령들의 인수로만 나오면 찾거나 보여 주는 것이라 막지 않는다. 그 밖(변수에 담기, curl, python 등)은 막는다.
 # awk(system())와 sed(e 명령)는 명령을 실행할 수 있어 넣지 않는다.
 READ_ONLY = {"rg", "grep", "egrep", "fgrep", "ag", "echo", "printf", "cat", "head", "tail", "less", "more", "wc", "sort", "jq"}
-WRAPPERS = {"env", "sudo", "nohup", "time", "command", "exec", "nice"}
-WRAPPER_OPT_WITH_VALUE = {"-u", "--unset", "-C", "--chdir", "-S", "--split-string", "-g", "--group", "-n", "--adjustment", "-p", "--prompt"}
+# 감싸개와, 그 감싸개에서 값을 받는 옵션(값 없는 옵션은 하나만 건너뛴다). timeout은 시간 인수 하나를 더 받는다.
+WRAPPERS = {
+    "env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"},
+    "sudo": {"-u", "--user", "-g", "--group", "-p", "--prompt", "-C", "--close-from", "-D", "--chdir", "-h", "--host", "-r", "--role", "-t", "--type", "-U", "--other-user"},
+    "nice": {"-n", "--adjustment"},
+    "timeout": {"-s", "--signal", "-k", "--kill-after"},
+    "nohup": set(), "time": set(), "command": set(), "exec": {"-a"}, "stdbuf": {"-i", "-o", "-e"},
+}
 
 
 def segments(cmd):
@@ -156,7 +162,7 @@ def _subst_end(text, i):
 
 
 def substitutions(text):
-    """셸이 실행하는 `$( … )`와 백틱 안의 명령. 작은따옴표 안과 `\$(`는 실행되지 않으므로 건너뛴다(큰따옴표 안은 실행된다)."""
+    """셸이 실행하는 `$( … )`와 백틱 안의 명령. 작은따옴표 안과 역슬래시를 붙인 `$(`는 실행되지 않으므로 건너뛴다(큰따옴표 안은 실행된다)."""
     out, i, quote, n = [], 0, None, len(text)
     while i < n:
         c = text[i]
@@ -188,8 +194,15 @@ def commands_in(cmd, depth=0):
     if depth > 3:
         return out
     inner = substitutions(cmd)
+    if re.search(r"<<-?\s*[A-Za-z_]", cmd):  # 따옴표 없는 heredoc 본문에서는 따옴표가 치환을 막지 않는다
+        inner += [m for m in re.findall(r"\$\(([^()]*)\)", cmd) if m not in inner]
     for toks in segments(cmd):
         inner += shell_payloads(toks)
+        if program(toks) == "eval":  # eval은 인수를 다시 셸 입력으로 실행한다
+            inner.append(" ".join(toks[toks.index(next(t for t in toks if os.path.basename(t) == "eval")) + 1:]))
+    for word in piped_into_shell(cmd):
+        if word.strip() and not word.startswith("-"):
+            inner.append(word)
     for payload in inner:
         if payload.strip() and payload != cmd:
             out += commands_in(payload, depth + 1)
@@ -197,23 +210,43 @@ def commands_in(cmd, depth=0):
 
 
 def program(toks):
-    """토막에서 실제로 실행되는 프로그램 이름. 변수 대입(X=…)과 env·sudo 같은 감싸개는 건너뛴다. 대입뿐이면 ''."""
+    """토막에서 실제로 실행되는 프로그램 이름. 변수 대입(X=…)과 env·sudo 같은 감싸개(그 옵션과 값까지)는 건너뛴다. 대입뿐이면 ''."""
     k = 0
     while k < len(toks):
         t = toks[k]
+        name = os.path.basename(t)
         if re.match(r"^\w+=", t):
             k += 1
-        elif os.path.basename(t) in WRAPPERS:
-            k += 1
-        elif t in WRAPPER_OPT_WITH_VALUE and k and os.path.basename(toks[k - 1]) in WRAPPERS | WRAPPER_OPT_WITH_VALUE:
-            k += 2
-        elif t == "timeout" and k + 1 < len(toks):
-            k += 2
-        elif t.startswith("-") and k and os.path.basename(toks[k - 1]) in WRAPPERS:
-            k += 1
-        else:
-            return os.path.basename(t)
+            continue
+        if name in WRAPPERS:
+            opts, k = WRAPPERS[name], k + 1
+            while k < len(toks) and (toks[k].startswith("-") or (name == "env" and re.match(r"^\w+=", toks[k]))):
+                k += 2 if toks[k] in opts else 1
+            if name == "timeout" and k < len(toks):
+                k += 1  # 시간
+            continue
+        return name
     return ""
+
+
+def piped_into_shell(cmd):
+    """`… | bash`처럼 앞 명령의 출력이 셸 입력이 되면, 앞 토막의 낱말들(그 출력일 수 있는 글). `;`·`&&` 뒤의 셸은 해당하지 않는다."""
+    lex = shlex.shlex(cmd.replace("\n", " ; "), posix=True, punctuation_chars=PUNCT)
+    lex.whitespace_split = True
+    lex.commenters = ""
+    try:
+        toks = list(lex)
+    except ValueError:
+        return []
+    out, left, cur, sep = [], [], [], None
+    for t in toks + [";"]:
+        if t and set(t) <= set(PUNCT):
+            if sep in ("|", "|&") and program(cur) in SHELLS and not shell_payloads(cur):
+                out += left
+            left, cur, sep = cur, [], t
+        else:
+            cur.append(t)
+    return out
 
 
 def merges_directly(toks):
@@ -386,10 +419,7 @@ def main():
 
     full = str(ti.get("command", ""))
     cmds = commands_in(full)
-    # `… | bash`처럼 앞 명령의 출력을 셸이 실행하면, 그 출력이 무엇일지 모르므로 명령 전체를 문자열로 다시 본다.
-    if any(program(t) in SHELLS and not shell_payloads(t) for t in segments(full)[1:]):
-        if API_MERGE.search(full) or re.search(r"\bgit\b.*\bpush\b.*\b(main|master)\b", full) or re.search(r"\bgh\b.*\bpr\b.*\bmerge\b", full):
-            block("셸로 넘기는 출력에 main push나 PR 병합이 들어 있습니다.")
+
     for cmd in cmds:
         if SECRET_IN_CMD.search(cmd) and READ_VERBS.search(cmd):
             block("비밀 파일을 읽는 명령입니다.")
