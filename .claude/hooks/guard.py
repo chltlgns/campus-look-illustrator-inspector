@@ -76,7 +76,9 @@ PUNCT = ";&|()"
 SHELL_OPT_WITH_VALUE = {"-O", "+O", "-o", "+o", "--rcfile", "--init-file"}
 GH_GLOBAL_WITH_VALUE = {"-R", "--repo"}
 GH_MERGE_WITH_VALUE = {"-b", "--body", "-F", "--body-file", "-t", "--subject", "-A", "--author-email", "--match-head-commit", "-R", "--repo"}
-HTTP_TOOLS = {"curl", "wget", "http", "https", "xh"}
+# 병합 API 문자열이 이 명령들의 인수로만 나오면 찾거나 보여 주는 것이라 막지 않는다. 그 밖(변수에 담기, curl, python 등)은 막는다.
+READ_ONLY = {"rg", "grep", "egrep", "fgrep", "ag", "echo", "printf", "cat", "head", "tail", "less", "more", "sed", "awk", "wc", "sort", "jq"}
+WRAPPERS = {"env", "sudo", "nohup", "time", "command", "exec", "nice"}
 
 
 def segments(cmd):
@@ -126,15 +128,53 @@ def shell_payloads(toks):
     return out
 
 
+def substitutions(text):
+    """`$( … )`와 백틱 안의 명령. 큰따옴표 안에서도 셸이 실행하므로 따옴표와 상관없이 꺼낸다."""
+    out, i = [], 0
+    while True:
+        i = text.find("$(", i)
+        if i < 0:
+            break
+        depth, j = 1, i + 2
+        while j < len(text) and depth:
+            depth += {"(": 1, ")": -1}.get(text[j], 0)
+            j += 1
+        out.append(text[i + 2:j - 1] if depth == 0 else text[i + 2:])
+        i += 2
+    out += re.findall(r"`([^`]*)`", text)
+    return out
+
+
 def commands_in(cmd, depth=0):
-    """명령 문자열과, 그 안에서 셸에 넘긴 명령 문자열들. 모두 같은 규칙으로 본다."""
+    """명령 문자열과, 그 안에서 셸에 넘기거나 치환으로 실행하는 명령 문자열들. 모두 같은 규칙으로 본다."""
     out = [cmd]
     if depth > 3:
         return out
+    inner = substitutions(cmd)
     for toks in segments(cmd):
-        for payload in shell_payloads(toks):
+        inner += shell_payloads(toks)
+    for payload in inner:
+        if payload.strip() and payload != cmd:
             out += commands_in(payload, depth + 1)
     return out
+
+
+def program(toks):
+    """토막에서 실제로 실행되는 프로그램 이름. 변수 대입(X=…)과 env·sudo 같은 감싸개는 건너뛴다. 대입뿐이면 ''."""
+    k = 0
+    while k < len(toks):
+        t = toks[k]
+        if re.match(r"^\w+=", t):
+            k += 1
+        elif os.path.basename(t) in WRAPPERS:
+            k += 1
+        elif t == "timeout" and k + 1 < len(toks):
+            k += 2
+        elif t.startswith("-") and k and os.path.basename(toks[k - 1]) in WRAPPERS:
+            k += 1
+        else:
+            return os.path.basename(t)
+    return ""
 
 
 def merges_directly(toks):
@@ -172,12 +212,14 @@ def merges_directly(toks):
 
 
 def calls_merge_api(toks):
-    """토막이 gh api나 curl 같은 HTTP 도구로 PR 병합 API를 부르는지. 병합 API 이름을 검색·출력만 하는 명령은 치지 않는다."""
-    names = [os.path.basename(t) for t in toks]
-    gh_api = any(names[n] == "gh" and "api" in toks[n + 1:] for n in range(len(names)))
-    if not (gh_api or HTTP_TOOLS & set(names)):
+    """토막에 PR 병합 API(pulls/<번호>/merge, mergePullRequest)가 나오는데, 찾거나 보여 주기만 하는 명령(rg, echo 등)이 아닌지.
+    gh api·curl·python 호출과 변수에 담아 두는 것(url=…/merge; curl "$url")을 모두 막는다."""
+    if not API_MERGE.search(" ".join(toks)):
         return False
-    return bool(API_MERGE.search(" ".join(toks)))
+    prog = program(toks)
+    if prog == "git" and len(toks) > 1 and any(t in ("log", "grep", "show", "diff") for t in toks[1:3]):
+        return False
+    return prog not in READ_ONLY
 
 
 def pushes_main(toks, cwd):
