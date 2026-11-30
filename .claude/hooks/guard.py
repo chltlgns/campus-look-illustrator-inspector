@@ -77,8 +77,10 @@ SHELL_OPT_WITH_VALUE = {"-O", "+O", "-o", "+o", "--rcfile", "--init-file"}
 GH_GLOBAL_WITH_VALUE = {"-R", "--repo"}
 GH_MERGE_WITH_VALUE = {"-b", "--body", "-F", "--body-file", "-t", "--subject", "-A", "--author-email", "--match-head-commit", "-R", "--repo"}
 # 병합 API 문자열이 이 명령들의 인수로만 나오면 찾거나 보여 주는 것이라 막지 않는다. 그 밖(변수에 담기, curl, python 등)은 막는다.
-READ_ONLY = {"rg", "grep", "egrep", "fgrep", "ag", "echo", "printf", "cat", "head", "tail", "less", "more", "sed", "awk", "wc", "sort", "jq"}
+# awk(system())와 sed(e 명령)는 명령을 실행할 수 있어 넣지 않는다.
+READ_ONLY = {"rg", "grep", "egrep", "fgrep", "ag", "echo", "printf", "cat", "head", "tail", "less", "more", "wc", "sort", "jq"}
 WRAPPERS = {"env", "sudo", "nohup", "time", "command", "exec", "nice"}
+WRAPPER_OPT_WITH_VALUE = {"-u", "--unset", "-C", "--chdir", "-S", "--split-string", "-g", "--group", "-n", "--adjustment", "-p", "--prompt"}
 
 
 def segments(cmd):
@@ -128,20 +130,55 @@ def shell_payloads(toks):
     return out
 
 
+def _subst_end(text, i):
+    """text[i]가 `$(` 다음 글자일 때, 짝이 맞는 `)`의 위치. 안쪽의 따옴표 속 괄호는 세지 않는다. 못 찾으면 끝."""
+    depth, quote, n = 1, None, len(text)
+    while i < n:
+        c = text[i]
+        if quote == "'":
+            if c == "'":
+                quote = None
+        elif c == "\\":
+            i += 1
+        elif quote == '"':
+            if c == '"':
+                quote = None
+        elif c in "'\"":
+            quote = c
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return n
+
+
 def substitutions(text):
-    """`$( … )`와 백틱 안의 명령. 큰따옴표 안에서도 셸이 실행하므로 따옴표와 상관없이 꺼낸다."""
-    out, i = [], 0
-    while True:
-        i = text.find("$(", i)
-        if i < 0:
-            break
-        depth, j = 1, i + 2
-        while j < len(text) and depth:
-            depth += {"(": 1, ")": -1}.get(text[j], 0)
-            j += 1
-        out.append(text[i + 2:j - 1] if depth == 0 else text[i + 2:])
-        i += 2
-    out += re.findall(r"`([^`]*)`", text)
+    """셸이 실행하는 `$( … )`와 백틱 안의 명령. 작은따옴표 안과 `\$(`는 실행되지 않으므로 건너뛴다(큰따옴표 안은 실행된다)."""
+    out, i, quote, n = [], 0, None, len(text)
+    while i < n:
+        c = text[i]
+        if quote == "'":
+            if c == "'":
+                quote = None
+        elif c == "\\":
+            i += 1
+        elif c == "'" and quote is None:
+            quote = "'"
+        elif c == '"':
+            quote = None if quote == '"' else '"'
+        elif text.startswith("$(", i):
+            end = _subst_end(text, i + 2)
+            out.append(text[i + 2:end])
+            i = end
+        elif c == "`":
+            end = text.find("`", i + 1)
+            end = n if end < 0 else end
+            out.append(text[i + 1:end])
+            i = end
+        i += 1
     return out
 
 
@@ -168,6 +205,8 @@ def program(toks):
             k += 1
         elif os.path.basename(t) in WRAPPERS:
             k += 1
+        elif t in WRAPPER_OPT_WITH_VALUE and k and os.path.basename(toks[k - 1]) in WRAPPERS | WRAPPER_OPT_WITH_VALUE:
+            k += 2
         elif t == "timeout" and k + 1 < len(toks):
             k += 2
         elif t.startswith("-") and k and os.path.basename(toks[k - 1]) in WRAPPERS:
@@ -347,6 +386,10 @@ def main():
 
     full = str(ti.get("command", ""))
     cmds = commands_in(full)
+    # `… | bash`처럼 앞 명령의 출력을 셸이 실행하면, 그 출력이 무엇일지 모르므로 명령 전체를 문자열로 다시 본다.
+    if any(program(t) in SHELLS and not shell_payloads(t) for t in segments(full)[1:]):
+        if API_MERGE.search(full) or re.search(r"\bgit\b.*\bpush\b.*\b(main|master)\b", full) or re.search(r"\bgh\b.*\bpr\b.*\bmerge\b", full):
+            block("셸로 넘기는 출력에 main push나 PR 병합이 들어 있습니다.")
     for cmd in cmds:
         if SECRET_IN_CMD.search(cmd) and READ_VERBS.search(cmd):
             block("비밀 파일을 읽는 명령입니다.")
