@@ -40,7 +40,8 @@ def decide(head, labels, issue_comments, review_comments):
     if not reviewed:
         return "pending", "Codex 리뷰 대기: 이 커밋은 아직 리뷰 전(커밋을 더 올렸으면 PR에 @codex review 댓글)"
     bad = [c for c in review_comments
-           if is_codex(c) and head in (c.get("commit_id"), c.get("original_commit_id"))
+           # 지적이 쓰인 커밋은 original_commit_id다. commit_id는 GitHub가 옛 댓글을 새 커밋으로 옮겨 붙일 때 바뀐다.
+           if is_codex(c) and c.get("original_commit_id") == head
            and (BADGE.search(c.get("body") or "") or [None, ""])[1] in ("P0", "P1")]
     if bad:
         return "failure", "이 커밋에 P0·P1 %d건: 고쳐서 push한 뒤 PR에 @codex review 댓글" % len(bad)
