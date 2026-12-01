@@ -150,8 +150,10 @@ def main():
     rules = repo_rules(top)
     if rules is None:
         block(".claude/guard.toml을 읽지 못했습니다(문법 오류나 틀린 정규식). 고칠 때까지 위험 명령을 가릴 수 없습니다.")
+    # bash -lc '…', "$(…)", `…`처럼 셸에 넘긴 명령은 따옴표 바로 뒤에서 시작하므로, 따옴표·치환 기호를 빈칸으로 바꾼 글에서도 찾는다.
+    plain = re.sub(r"[\"'`]|\$\(", " ", cmd)
     for pattern, why in rules:
-        if re.search(pattern, cmd):
+        if re.search(pattern, cmd) or re.search(pattern, plain):
             block("사람 승인이 필요한 명령입니다.\n규칙: %s%s" % (pattern, "\n이유: " + why if why else ""))
 
 
