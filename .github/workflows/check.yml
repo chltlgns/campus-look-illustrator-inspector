@@ -49,5 +49,9 @@ jobs:
           echo '.venv/' >> .git/info/exclude  # 검사가 '바뀐 파일'로 세지 않게
           python -m venv .venv
           git ls-files -z '*requirements*.txt' | xargs -0 -r -n1 .venv/bin/python -m pip install -q -r
+      # 저장소마다 검사 전에 필요한 준비(시스템 글꼴 같은 것)는 그 저장소의 scripts/ci-setup.sh에 둔다. 이 파일은 sync-repo가 덮어쓰므로 여기에 적지 않는다.
+      - name: 저장소별 준비
+        if: ${{ hashFiles('scripts/ci-setup.sh') != '' }}
+        run: bash scripts/ci-setup.sh
       - name: 검사
         run: bash scripts/check.sh
